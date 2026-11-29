@@ -94,10 +94,18 @@ interface Pending {
   timer: ReturnType<typeof setTimeout>
   /** The radio confirmed it took the packet (queue_status). */
   accepted: boolean
+  /** A DM asking the recipient for an ACK. */
+  wantAck: boolean
+  /** Outcome shown; only the recipient's ACK still changes it. */
+  settled?: boolean
 }
 
 /** Fallback if a queue_status never names our packet. */
 const ACCEPT_TIMEOUT_MS = 25_000
+/** How long a DM waits for the recipient's ACK before it settles. */
+const DM_ACK_WAIT_MS = 90_000
+/** A later ACK still marks the DM delivered, up to this long after the radio took it. */
+const LATE_ACK_MS = 300_000
 
 export class MeshtasticClient implements RadioClient {
   readonly protocol = 'meshtastic' as const
@@ -254,7 +262,7 @@ export class MeshtasticClient implements RadioClient {
       case 'queue_status': {
         this.accepting.get(m.meshPacketId)?.()
         const pend = this.pending.get(m.meshPacketId)
-        if (!pend) break
+        if (!pend || pend.settled) break
         if (m.res !== 0) {
           clearTimeout(pend.timer)
           this.pending.delete(m.meshPacketId)
@@ -510,8 +518,12 @@ export class MeshtasticClient implements RadioClient {
     const reqId = p.decoded?.requestId
     const pend = reqId !== undefined ? this.pending.get(reqId) : undefined
     if (!pend) return
-    this.accept(reqId!)
     const err = r.errorReason ?? 0
+    if (pend.settled) {
+      if (err === 0 && p.from === pend.to) this.delivered(reqId!, pend)
+      return
+    }
+    this.accept(reqId!)
     if (err !== 0) {
       this.sink.updateMessage(pend.localId, { status: 'failed', settled: true })
       this.sink.log({ dir: 'info', kind: 'routing', summary: `send failed: ${ROUTING_ERROR[err] ?? err}` })
@@ -520,8 +532,15 @@ export class MeshtasticClient implements RadioClient {
     } else if (p.from === this.myNum) {
       this.sink.updateMessage(pend.localId, { repeats: 1 })
     } else if (p.from === pend.to) {
-      this.sink.updateMessage(pend.localId, { status: 'acked', repeats: 1 })
+      if (pend.wantAck) this.delivered(reqId!, pend)
+      else this.sink.updateMessage(pend.localId, { status: 'acked', repeats: 1 })
     }
+  }
+
+  private delivered(id: number, pend: Pending) {
+    clearTimeout(pend.timer)
+    this.pending.delete(id)
+    this.sink.updateMessage(pend.localId, { status: 'acked', repeats: 1, settled: true })
   }
 
   private onTraceroute(target: number, r: ReturnType<typeof decodeRouteDiscovery>) {
@@ -631,7 +650,13 @@ export class MeshtasticClient implements RadioClient {
       id,
     })
     // Some boards read serial input only every ~20 s; stay 'pending' until the radio takes it.
-    this.pending.set(id, { localId, to, accepted: false, timer: setTimeout(() => this.accept(id), ACCEPT_TIMEOUT_MS) })
+    this.pending.set(id, {
+      localId,
+      to,
+      accepted: false,
+      wantAck: isDm && hopLimit !== 0,
+      timer: setTimeout(() => this.accept(id), ACCEPT_TIMEOUT_MS),
+    })
   }
 
   private accept(id: number) {
@@ -640,10 +665,15 @@ export class MeshtasticClient implements RadioClient {
     pend.accepted = true
     clearTimeout(pend.timer)
     this.sink.updateMessage(pend.localId, { status: 'sent' })
-    pend.timer = setTimeout(() => {
-      this.pending.delete(id)
-      this.sink.updateMessage(pend.localId, { settled: true })
-    }, REPEAT_WINDOW_MS)
+    pend.timer = setTimeout(
+      () => {
+        this.sink.updateMessage(pend.localId, { settled: true })
+        if (!pend.wantAck) return void this.pending.delete(id)
+        pend.settled = true
+        pend.timer = setTimeout(() => this.pending.delete(id), LATE_ACK_MS - DM_ACK_WAIT_MS)
+      },
+      pend.wantAck ? DM_ACK_WAIT_MS : REPEAT_WINDOW_MS,
+    )
   }
 
   /** The radio's hop limit; proto3 leaves out 0. 3 until the LoRa config arrives. */
